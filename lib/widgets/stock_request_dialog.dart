@@ -1,0 +1,898 @@
+// lib/widgets/stock_request_dialog.dart
+
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:puliyadis_app/api/category_service.dart';
+import 'package:puliyadis_app/api/stock_service.dart';
+import 'package:puliyadis_app/models/product.dart';
+import 'package:puliyadis_app/models/product_variant.dart';
+import 'package:puliyadis_app/models/sale_mode.dart';
+import 'package:puliyadis_app/models/temp_outlet_available_stock.dart';
+import 'package:puliyadis_app/widgets/billing/product_grid_panel.dart';
+
+class StockRequestDialog extends StatefulWidget {
+  final VoidCallback onSubmitted;
+  const StockRequestDialog({super.key, required this.onSubmitted});
+
+  @override
+  _StockRequestDialogState createState() => _StockRequestDialogState();
+}
+
+class _StockRequestDialogState extends State<StockRequestDialog> {
+  final StockService _stockService = StockService();
+  final CategoryService _categoryService = CategoryService();
+
+  final _notesController = TextEditingController();
+  final _searchController = TextEditingController();
+
+  List<ProductVariant> _allVariants = [];
+  List<ProductVariant> _filteredVariants = [];
+  Map<int, TempOutletAvailableStock> _availableStock = {};
+
+  List<Map<String, dynamic>> _batches = [];
+  int? _selectedBatchId;
+  DateTime _selectedDate = DateTime.now();
+
+  final Map<int, double> _requestCart = {};
+  final Map<int, ProductVariant> _cartDetails = {};
+  final Map<int, TextEditingController> _qtyControllers = {};
+
+  bool _isLoading = true;
+  bool _isSubmitting = false;
+
+  double _currentGridExtent = 160.0;
+
+  final Color _bgLeft = const Color(0xFFF8F9FA);
+  final Color _bgRight = Colors.white;
+  final Color _accentColor = const Color(0xFF0D47A1);
+  final Color _textDark = const Color(0xFF1F2937);
+
+  @override
+  void initState() {
+    super.initState();
+    _loadData();
+    _searchController.addListener(_filterProducts);
+  }
+
+  Future<void> _loadData() async {
+    try {
+      final results = await Future.wait([
+        _categoryService.fetchProductsWithVariants(),
+        _stockService.fetchAvailableStock(),
+        _stockService.fetchRequestBatches(),
+      ]);
+
+      final products = results[0] as List<Product>;
+      final stockList = results[1] as List<TempOutletAvailableStock>;
+      final batchList = results[2] as List<Map<String, dynamic>>;
+
+      if (mounted) {
+        setState(() {
+          _allVariants = products.expand((p) => p.variants).toList();
+          _filteredVariants = _allVariants;
+          _availableStock = {
+            for (var item in stockList) item.productVariant.id: item
+          };
+          _batches = batchList;
+          _isLoading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) Navigator.of(context).pop();
+    }
+  }
+
+  void _filterProducts() {
+    final query = _searchController.text.toLowerCase();
+    setState(() {
+      _filteredVariants = _allVariants.where((v) {
+        return (v.product?.name.toLowerCase() ?? '').contains(query) ||
+            v.name.toLowerCase().contains(query);
+      }).toList();
+    });
+  }
+
+  void _addItemToRequest(List<ProductVariant> variants) {
+    final v = variants.first;
+    setState(() {
+      if (_requestCart.containsKey(v.id)) {
+        _requestCart[v.id] = _requestCart[v.id]! + 1;
+        _qtyControllers[v.id]!.text = _requestCart[v.id]!.toInt().toString();
+      } else {
+        _requestCart[v.id] = 1;
+        _cartDetails[v.id] = v;
+        _qtyControllers[v.id] = TextEditingController(text: '1');
+      }
+    });
+  }
+
+  void _updateQty(int id, double delta) {
+    setState(() {
+      if (!_requestCart.containsKey(id)) return;
+      double newQty = _requestCart[id]! + delta;
+
+      if (newQty <= 0) {
+        _requestCart.remove(id);
+        _cartDetails.remove(id);
+        _qtyControllers.remove(id);
+      } else {
+        _requestCart[id] = newQty;
+        _qtyControllers[id]!.text = newQty == newQty.toInt()
+            ? newQty.toInt().toString()
+            : newQty.toStringAsFixed(1);
+      }
+    });
+  }
+
+  Future<void> _pickDate() async {
+    final DateTime? picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDate,
+      firstDate: DateTime.now().subtract(const Duration(days: 1)),
+      lastDate: DateTime.now().add(const Duration(days: 30)),
+    );
+    if (picked != null && picked != _selectedDate) {
+      setState(() {
+        _selectedDate = picked;
+      });
+    }
+  }
+
+  bool _validateBatchTime(int batchId) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final checkDate =
+        DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day);
+
+    if (checkDate.isAfter(today)) return true;
+    if (checkDate.isBefore(today)) return false;
+
+    final batch = _batches.firstWhere((b) => b['id'] == batchId);
+    final timeStr = batch['start_time'];
+
+    final parts = timeStr.split(':');
+    final batchDateTime = DateTime(
+        now.year, now.month, now.day, int.parse(parts[0]), int.parse(parts[1]));
+
+    final diff = batchDateTime.difference(now).inMinutes;
+    return diff >= 90;
+  }
+
+  void _showConfirmationDialog() {
+    if (_requestCart.isEmpty || _selectedBatchId == null) return;
+
+    if (!_validateBatchTime(_selectedBatchId!)) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text(
+            "Cut-off time passed for this batch today! (Must be 1.5h before)"),
+        backgroundColor: Colors.redAccent,
+        behavior: SnackBarBehavior.floating,
+      ));
+      return;
+    }
+
+    final batchName =
+        _batches.firstWhere((b) => b['id'] == _selectedBatchId)['batch_code'];
+    final dateStr = DateFormat('EEEE, MMM d, yyyy').format(_selectedDate);
+
+    showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) {
+          return Dialog(
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            child: Container(
+              width: 500,
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.inventory_2,
+                          color: Color(0xFF0D47A1), size: 28),
+                      SizedBox(width: 12),
+                      Text("Review Order",
+                          style: TextStyle(
+                              fontSize: 22, fontWeight: FontWeight.bold)),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                        color: Colors.blue.shade50,
+                        borderRadius: BorderRadius.circular(8)),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text("Target Date",
+                                style: TextStyle(
+                                    fontSize: 12, color: Colors.grey)),
+                            Text(dateStr,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF0D47A1))),
+                          ],
+                        ),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            const Text("Batch",
+                                style: TextStyle(
+                                    fontSize: 12, color: Colors.grey)),
+                            Text(batchName,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF0D47A1))),
+                          ],
+                        )
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  const Text("Items to request:",
+                      style: TextStyle(fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 8),
+                  Container(
+                    constraints: const BoxConstraints(maxHeight: 250),
+                    decoration: BoxDecoration(
+                        border: Border.all(color: Colors.grey.shade200),
+                        borderRadius: BorderRadius.circular(8)),
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: _requestCart.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        int id = _requestCart.keys.elementAt(index);
+                        final v = _cartDetails[id]!;
+                        final qty = _requestCart[id]!;
+                        return ListTile(
+                          dense: true,
+                          title: Text(v.product?.name ?? 'Unknown'),
+                          trailing: Text(
+                              "${qty == qty.toInt() ? qty.toInt() : qty.toStringAsFixed(1)} ${v.product?.unit?.name ?? ''}",
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.bold, fontSize: 14)),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: const Text("Cancel & Edit",
+                              style: TextStyle(color: Colors.grey))),
+                      const SizedBox(width: 12),
+                      ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx); // Close confirmation popup
+                          _submitRequest(); // Run actual API call
+                        },
+                        icon: const Icon(Icons.send),
+                        label: const Text("Confirm & Send"),
+                        style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF0D47A1),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 24, vertical: 12)),
+                      )
+                    ],
+                  )
+                ],
+              ),
+            ),
+          );
+        });
+  }
+
+  Future<void> _submitRequest() async {
+    setState(() => _isSubmitting = true);
+
+    final List<Map<String, dynamic>> items = _requestCart.entries.map((e) {
+      return {'product_id': e.key, 'quantity': e.value};
+    }).toList();
+
+    try {
+      await _stockService.submitMultiStockRequest(
+        items: items,
+        batchId: _selectedBatchId!,
+        date: _selectedDate,
+        notes: _notesController.text,
+      );
+      widget.onSubmitted();
+      if (mounted) {
+        Navigator.of(context).pop(); // Close main dialog
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text("Stock Request Submitted Successfully"),
+          backgroundColor: Colors.green,
+        ));
+      }
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("Error: $e"), backgroundColor: Colors.red));
+    } finally {
+      if (mounted) setState(() => _isSubmitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (context, constraints) {
+      bool isMobile = constraints.maxWidth < 1000;
+
+      return Dialog(
+        insetPadding: EdgeInsets.all(isMobile ? 12 : 24),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        backgroundColor: Colors.white,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+              maxWidth: 1300,
+              maxHeight:
+                  isMobile ? MediaQuery.of(context).size.height * 0.9 : 850),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: Column(
+              children: [
+                _buildUnifiedHeader(isMobile),
+                Expanded(
+                  child: _isLoading
+                      ? Center(
+                          child: CircularProgressIndicator(color: _accentColor))
+                      : isMobile
+                          ? _buildMobileLayout()
+                          : _buildDesktopLayout(),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    });
+  }
+
+  Widget _buildUnifiedHeader(bool isMobile) {
+    if (isMobile) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          border: Border(bottom: BorderSide(color: Colors.grey.shade200)),
+        ),
+        child: Column(
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text("Stock Request",
+                    style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        color: _textDark)),
+                IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(context))
+              ],
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 48, // FIX: Increased height from 40 to 48
+              child: TextField(
+                controller: _searchController,
+                decoration: InputDecoration(
+                  hintText: "Search products...",
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  filled: true,
+                  fillColor: Colors.grey.shade100,
+                  isDense: true,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: BorderSide.none),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: InkWell(
+                    onTap: _pickDate,
+                    child: Container(
+                      height: 48, // FIX: Increased height
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.grey.shade300)),
+                      child: Row(
+                        children: [
+                          Icon(Icons.calendar_today,
+                              size: 16, color: _accentColor),
+                          const SizedBox(width: 4),
+                          Expanded(
+                              child: Text(
+                                  DateFormat('MMM dd').format(_selectedDate),
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 12))),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Container(
+                    height: 48, // FIX: Increased height
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.grey.shade300)),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<int>(
+                        hint:
+                            const Text("Batch", style: TextStyle(fontSize: 12)),
+                        value: _selectedBatchId,
+                        isExpanded: true,
+                        style: TextStyle(
+                            color: _textDark,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 12),
+                        items: _batches
+                            .map((b) => DropdownMenuItem<int>(
+                                value: b['id'], child: Text(b['batch_code'])))
+                            .toList(),
+                        onChanged: (val) =>
+                            setState(() => _selectedBatchId = val),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        border: Border(bottom: BorderSide(color: Colors.grey.shade200)),
+      ),
+      child: Row(
+        children: [
+          const Text("Stock Request",
+              style: TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF1F2937))),
+          const SizedBox(width: 24),
+          Expanded(
+            flex: 3,
+            child: SizedBox(
+              height: 48, // FIX: Increased height
+              child: TextField(
+                controller: _searchController,
+                decoration: InputDecoration(
+                  hintText: "Search products...",
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  filled: true,
+                  fillColor: Colors.grey.shade100,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: BorderSide.none),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 2,
+            child: InkWell(
+              onTap: _pickDate,
+              child: Container(
+                height: 48, // FIX: Increased height
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.grey.shade300)),
+                child: Row(
+                  children: [
+                    Icon(Icons.calendar_today_rounded,
+                        size: 16, color: _accentColor),
+                    const SizedBox(width: 8),
+                    Expanded(
+                        child: Text(
+                            DateFormat('MMM dd, yyyy').format(_selectedDate),
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w600, fontSize: 13))),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 2,
+            child: Container(
+              height: 48, // FIX: Increased height
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.grey.shade300)),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<int>(
+                  hint: const Text("Select Batch",
+                      style: TextStyle(fontSize: 13)),
+                  value: _selectedBatchId,
+                  isExpanded: true,
+                  style: TextStyle(
+                      color: _textDark,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13),
+                  items: _batches
+                      .map((b) => DropdownMenuItem<int>(
+                          value: b['id'], child: Text(b['batch_code'])))
+                      .toList(),
+                  onChanged: (val) => setState(() => _selectedBatchId = val),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 16),
+          Container(
+            width: 140,
+            height: 48, // FIX: Increased height
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            decoration: BoxDecoration(
+                color: Colors.grey.shade100,
+                borderRadius: BorderRadius.circular(20)),
+            child: Row(
+              children: [
+                IconButton(
+                  icon:
+                      const Icon(Icons.remove, size: 16, color: Colors.black54),
+                  onPressed: () {
+                    if (_currentGridExtent > 100)
+                      setState(() => _currentGridExtent -= 20);
+                  },
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                ),
+                Expanded(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      activeTrackColor: _accentColor,
+                      thumbColor: _accentColor,
+                      trackHeight: 2.0,
+                      thumbShape:
+                          const RoundSliderThumbShape(enabledThumbRadius: 6.0),
+                    ),
+                    child: Slider(
+                      value: _currentGridExtent,
+                      min: 100,
+                      max: 300,
+                      onChanged: (val) =>
+                          setState(() => _currentGridExtent = val),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.add, size: 16, color: Colors.black54),
+                  onPressed: () {
+                    if (_currentGridExtent < 300)
+                      setState(() => _currentGridExtent += 20);
+                  },
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 16),
+          IconButton(
+            onPressed: () => Navigator.pop(context),
+            icon: const Icon(Icons.close),
+            style: IconButton.styleFrom(
+                backgroundColor: Colors.grey.shade100,
+                foregroundColor: Colors.black54),
+          )
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDesktopLayout() {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          flex: 65,
+          child: Container(
+            color: _bgLeft,
+            child: Padding(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
+              child: ProductGridPanel(
+                variants: _filteredVariants,
+                onProductTapped: _addItemToRequest,
+                availableStock: _availableStock,
+                approvedForNegativeSale: const {},
+                saleMode: SaleMode.counter,
+                crossAxisExtent: _currentGridExtent,
+                showPrice: false,
+              ),
+            ),
+          ),
+        ),
+        Expanded(
+          flex: 35,
+          child: _buildRightPanel(),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMobileLayout() {
+    return DefaultTabController(
+      length: 2,
+      child: Column(
+        children: [
+          Container(
+            color: _accentColor,
+            child: const TabBar(
+              indicatorColor: Colors.white,
+              labelColor: Colors.white,
+              unselectedLabelColor: Colors.white60,
+              tabs: [
+                Tab(icon: Icon(Icons.list), text: "Select Products"),
+                Tab(icon: Icon(Icons.shopping_cart), text: "Review Cart"),
+              ],
+            ),
+          ),
+          Expanded(
+            child: TabBarView(
+              children: [
+                Container(
+                  color: _bgLeft,
+                  child: ProductGridPanel(
+                    variants: _filteredVariants,
+                    onProductTapped: _addItemToRequest,
+                    availableStock: _availableStock,
+                    approvedForNegativeSale: const {},
+                    saleMode: SaleMode.counter,
+                    crossAxisExtent: _currentGridExtent,
+                    showPrice: false,
+                  ),
+                ),
+                _buildRightPanel(),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRightPanel() {
+    return Container(
+      color: _bgRight,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+                border:
+                    Border(bottom: BorderSide(color: Colors.grey.shade100))),
+            child: Row(
+              children: [
+                Icon(Icons.shopping_bag_outlined,
+                    color: _accentColor, size: 20),
+                const SizedBox(width: 8),
+                Text("Requested Items",
+                    style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                        color: _textDark)),
+                const Spacer(),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                      color: _accentColor.withAlpha(25),
+                      borderRadius: BorderRadius.circular(8)),
+                  child: Text("${_requestCart.length} Items",
+                      style: TextStyle(
+                          color: _accentColor,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 12)),
+                )
+              ],
+            ),
+          ),
+          Expanded(
+            child: _requestCart.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.add_shopping_cart_rounded,
+                            size: 48, color: Colors.grey.shade300),
+                        const SizedBox(height: 16),
+                        Text("No items selected",
+                            style: TextStyle(color: Colors.grey.shade400)),
+                      ],
+                    ),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.all(20),
+                    itemCount: _requestCart.length,
+                    separatorBuilder: (c, i) => const Divider(height: 24),
+                    itemBuilder: (context, index) {
+                      int id = _requestCart.keys.elementAt(index);
+                      return _buildCartItem(_cartDetails[id]!);
+                    },
+                  ),
+          ),
+          _buildRightPanelFooter(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCartItem(ProductVariant v) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Container(
+          width: 50,
+          height: 50,
+          decoration: BoxDecoration(
+              color: Colors.grey.shade100,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.grey.shade200),
+              image: v.product?.imageUrl != null
+                  ? DecorationImage(
+                      image: NetworkImage(v.product!.imageUrl!),
+                      fit: BoxFit.cover)
+                  : null),
+          child: v.product?.imageUrl == null
+              ? const Icon(Icons.fastfood, size: 20, color: Colors.grey)
+              : null,
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(v.product?.name ?? '',
+                  style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: _textDark,
+                      fontSize: 14)),
+              const SizedBox(height: 2),
+              Text(v.product?.unit?.name ?? 'Units',
+                  style: TextStyle(color: Colors.grey.shade500, fontSize: 12)),
+            ],
+          ),
+        ),
+        // FIX: Removed fixed height, replaced with vertical padding
+        Container(
+          decoration: BoxDecoration(
+              color: Colors.grey.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.grey.shade200)),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              InkWell(
+                  onTap: () => _updateQty(v.id, -1),
+                  child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                      child: Icon(Icons.remove, size: 16))),
+              SizedBox(
+                width: 45,
+                child: TextField(
+                  controller: _qtyControllers[v.id],
+                  keyboardType: TextInputType.number,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.bold, fontSize: 14),
+                  decoration: const InputDecoration(
+                    border: InputBorder.none,
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(vertical: 8),
+                  ),
+                  onChanged: (val) {
+                    double? newQty = double.tryParse(val);
+                    if (newQty != null) {
+                      _requestCart[v.id] = newQty;
+                    }
+                  },
+                ),
+              ),
+              InkWell(
+                  onTap: () => _updateQty(v.id, 1),
+                  child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                      child: Icon(Icons.add, size: 16))),
+            ],
+          ),
+        )
+      ],
+    );
+  }
+
+  Widget _buildRightPanelFooter() {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+          color: Colors.white,
+          border: Border(top: BorderSide(color: Colors.grey.shade100)),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withOpacity(0.05),
+                blurRadius: 10,
+                offset: const Offset(0, -4))
+          ]),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _notesController,
+            decoration: InputDecoration(
+              hintText: "Add notes (optional)...",
+              filled: true,
+              fillColor: Colors.grey.shade50,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide.none),
+            ),
+          ),
+          const SizedBox(height: 16),
+          ElevatedButton(
+            onPressed: (_isSubmitting ||
+                    _requestCart.isEmpty ||
+                    _selectedBatchId == null)
+                ? null
+                : _showConfirmationDialog,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: _accentColor,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            ),
+            child: _isSubmitting
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(
+                        color: Colors.white, strokeWidth: 2))
+                : const Text("REVIEW & SUBMIT",
+                    style: TextStyle(
+                        fontWeight: FontWeight.bold, letterSpacing: 0.5)),
+          )
+        ],
+      ),
+    );
+  }
+}
